@@ -14,8 +14,11 @@
 //! - the socket + discovery file are 0600 — only the same user can connect;
 //! - a per-launch random bearer token must accompany every request (second
 //!   factor against fd-passing/inherited-handle surprises);
-//! - the FIRST agent-triggered start shows a blocking in-app consent dialog
-//!   ("remember" persists to agent-consent.json; deny blocks the bridge);
+//! - the first agent request (`start` or `sources`) shows a blocking in-app
+//!   consent dialog, and the microphone has its own. Answers are kept in this
+//!   process's memory only (see `agent_consent.rs`), never in a file another
+//!   program running as this user could write; a grant expires, a refusal is
+//!   not permanent, and starts are rate-limited;
 //! - every agent recording uses the app's normal recording pipeline, so the
 //!   standard recording indicator is always visible, and macOS TCC screen
 //!   permission applies to the app exactly as for human recordings;
@@ -54,6 +57,7 @@ use tokio::net::UnixListener;
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 
+use crate::agent_consent::{Check, Consent, Scope, GRANT_TTL};
 use crate::auth::AuthState;
 use crate::recording::RecordingController;
 use crate::types::{AudioOptionsDto, CaptureSourceDto, RecordingMode, RecordingPhase};
@@ -148,6 +152,11 @@ static LAST_RESULT: Mutex<Option<serde_json::Value>> = Mutex::new(None);
 /// clear "stopped from the app" error instead of a bare "no session". One-shot.
 static EXTERNAL_STOP: Mutex<Option<String>> = Mutex::new(None);
 static COMMAND_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// What the user has agreed to, in memory only (see `agent_consent`).
+static CONSENT: Mutex<Consent> = Mutex::new(Consent::new());
+/// One consent dialog at a time. `sources` runs outside COMMAND_LOCK, so two
+/// callers could otherwise stack dialogs; whoever waits re-checks the answer.
+static PROMPT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Drop the active agent session IF it belongs to `recording_id`. Called by the
 /// recording controller from EVERY stop/cancel path (human tray/menu clicks and
@@ -371,6 +380,7 @@ async fn run(app: AppHandle) -> Result<()> {
         .app_data_dir()
         .context("resolve app data dir")?;
     std::fs::create_dir_all(&data_dir).context("create app data dir")?;
+    forget_legacy_consent_file(&data_dir);
 
     #[cfg(unix)]
     let (address, listener) = bind_socket(&data_dir)?;
@@ -521,9 +531,16 @@ where
                 // the command lock, or health polling would hang.
                 cmd_status(&app)
             } else if req.cmd == "sources" {
-                // Also read-only — an agent enumerating windows must not block
-                // behind an in-flight stop/upload.
-                cmd_sources().await
+                // Read-only, so it stays outside COMMAND_LOCK: an agent
+                // enumerating windows must not block behind an in-flight
+                // stop/upload. It is NOT consent-free: window titles and app
+                // names are what screen-recording permission protects, so it
+                // asks the same question `start` does.
+                match ensure_consent(&app, Scope::Screen).await {
+                    Ok(true) => cmd_sources().await,
+                    Ok(false) => err_json("consent_denied", CONSENT_DENIED),
+                    Err(err) => err_json("consent_error", &format!("{err:#}")),
+                }
             } else {
                 // Serialize all MUTATING commands: no start/stop/mark races.
                 let _guard = COMMAND_LOCK.lock().await;
@@ -618,7 +635,7 @@ async fn cmd_start(app: &AppHandle, req: BridgeRequest) -> String {
         Err(err) => return err,
     };
 
-    match ensure_consent(app).await {
+    match ensure_consent(app, Scope::Screen).await {
         Ok(true) => {}
         Ok(false) => return err_json("consent_denied", CONSENT_DENIED),
         Err(err) => return err_json("consent_error", &format!("{err:#}")),
@@ -668,6 +685,27 @@ async fn cmd_start(app: &AppHandle, req: BridgeRequest) -> String {
     // the agent asked for a Local take, no countdown: the agent wants frames
     // now, not a 3-2-1 overlay.
     let audio = agent_audio_options(req.audio.as_ref());
+    // Listening to the room is a separate decision from recording the screen.
+    // Refuse rather than silently drop the mic: the agent asked for it, and
+    // must not believe it got it.
+    if audio.include_mic {
+        match ensure_consent(app, Scope::Microphone).await {
+            Ok(true) => {}
+            Ok(false) => return err_json("mic_consent_denied", MIC_CONSENT_DENIED),
+            Err(err) => return err_json("consent_error", &format!("{err:#}")),
+        }
+    }
+    // One grant must not become continuous recording through back-to-back
+    // sessions (each is capped at HARD_CAP_SEC).
+    if let Err(wait) = CONSENT.lock().note_start(Instant::now()) {
+        return err_json(
+            "rate_limited",
+            &format!(
+                "too many agent recordings started recently; try again in {} minutes",
+                wait.as_secs() / 60 + 1
+            ),
+        );
+    }
     let recording_id = match rec
         .start(
             app,
@@ -1023,36 +1061,68 @@ fn local_stop_result(
 // Consent
 // ---------------------------------------------------------------------------
 
-const CONSENT_MESSAGE: &str = "A local AI agent (for example Claude Code) is asking Clipy Local to record your screen.\n\nThe normal recording indicator will always be visible, recordings stop at their time limit, and only programs running as your user can ask. Recordings stay on this computer.\n\nAllow agent-triggered recordings?";
-const CONSENT_TITLE: &str = "Clipy Local: allow AI agents to record?";
-const CONSENT_DENIED: &str = "the user declined agent-triggered recordings (allow them again by deleting agent-consent.json in the Clipy Local app data folder)";
+const CONSENT_DENIED: &str =
+    "the user declined agent-triggered recordings; Clipy Local will ask again in about 10 minutes";
+const MIC_CONSENT_DENIED: &str =
+    "the user declined microphone recording for agents; start again without the microphone, or after Clipy Local asks again in about 10 minutes";
 
-#[derive(Serialize, Deserialize)]
-struct ConsentFile {
-    status: String, // "granted" | "denied"
+/// Consent used to be a bare `agent-consent.json` that any program running as
+/// this user could write to pre-grant itself. It is no longer read; a leftover
+/// one is deleted so a stale "granted" can never mean anything.
+fn forget_legacy_consent_file(data_dir: &Path) {
+    let _ = std::fs::remove_file(data_dir.join("agent-consent.json"));
 }
 
-async fn ensure_consent(app: &AppHandle) -> Result<bool> {
-    let path = app
-        .path()
-        .app_data_dir()
-        .context("resolve app data dir")?
-        .join("agent-consent.json");
-
-    if let Ok(raw) = std::fs::read_to_string(&path) {
-        if let Ok(consent) = serde_json::from_str::<ConsentFile>(&raw) {
-            return Ok(consent.status == "granted");
+fn consent_dialog_text(scope: Scope) -> (String, String) {
+    match scope {
+        Scope::Screen => {
+            let hours = GRANT_TTL.as_secs() / 3600;
+            (
+                crate::i18n::t("agentConsent.title"),
+                format!(
+                    "{}\n\n{}",
+                    crate::i18n::t("agentConsent.body"),
+                    crate::i18n::t_with("agentConsent.scope", &[("hours", hours.to_string())]),
+                ),
+            )
         }
+        Scope::Microphone => (
+            crate::i18n::t("agentConsent.micTitle"),
+            crate::i18n::t("agentConsent.micBody"),
+        ),
+    }
+}
+
+/// Whether the user has agreed to `scope`, asking if they have not. The
+/// answer is kept in memory only, for `GRANT_TTL` (a refusal for
+/// `DENY_COOLDOWN`), never on disk.
+async fn ensure_consent(app: &AppHandle, scope: Scope) -> Result<bool> {
+    let known = |check: Check| match check {
+        Check::Granted => Some(true),
+        Check::CoolingDown => Some(false),
+        Check::AskUser => None,
+    };
+    let state = CONSENT.lock().check(scope, Instant::now());
+    if let Some(answer) = known(state) {
+        return Ok(answer);
     }
 
+    // One dialog at a time; a caller that waited reuses the answer just given.
+    let _prompt = PROMPT_LOCK.lock().await;
+    let state = CONSENT.lock().check(scope, Instant::now());
+    if let Some(answer) = known(state) {
+        return Ok(answer);
+    }
+
+    let (title, body) = consent_dialog_text(scope);
     // Blocking dialog must not sit on the async runtime.
     let app_for_dialog = app.clone();
     let granted = tokio::task::spawn_blocking(move || {
         use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
         app_for_dialog
             .dialog()
-            .message(crate::i18n::t("agentConsent.body"))
-            .title(crate::i18n::t("agentConsent.title"))
+            .message(body)
+            .title(title)
             // Info, not Warning: on macOS the Warning kind forces the generic
             // yellow caution triangle and suppresses the app icon, so the
             // dialog reads as an anonymous system alert rather than as Clipy
@@ -1067,12 +1137,11 @@ async fn ensure_consent(app: &AppHandle) -> Result<bool> {
     .await
     .context("consent dialog task")?;
 
-    let consent = ConsentFile {
-        status: if granted { "granted" } else { "denied" }.to_string(),
-    };
-    if let Ok(raw) = serde_json::to_string_pretty(&consent) {
-        let _ = write_discovery_file(&path, &raw);
-    }
+    CONSENT.lock().answer(scope, granted, Instant::now());
+    tracing::info!(
+        "agent bridge: {scope:?} consent {} (asked the user)",
+        if granted { "granted" } else { "declined" }
+    );
     Ok(granted)
 }
 
