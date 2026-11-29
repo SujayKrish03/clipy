@@ -101,6 +101,7 @@ mod pointer;
 // the security model (UDS + token + consent dialog + max-duration rail).
 // Both editions: Clipy Local's agent takes are Local takes.
 mod agent_bridge;
+mod agent_consent;
 
 use tauri::{Emitter, Listener, Manager, WindowEvent};
 use tauri_plugin_deep_link::DeepLinkExt;

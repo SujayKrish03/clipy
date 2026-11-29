@@ -56,7 +56,10 @@
       "title": "Clipy: allow AI agents to record?",
       "body": "A local AI agent (for example Claude Code) is asking Clipy to record your screen.\n\nThe normal recording indicator will always be visible, recordings auto-stop at their time limit, and only programs running as your user can ask.\n\nAllow agent-triggered recordings?",
       "allow": "Allow",
-      "dontAllow": "Don't Allow"
+      "dontAllow": "Don't Allow",
+      "scope": "Your answer covers every program on this account until Clipy quits or {hours} hours pass. It does not include the microphone, which is asked about separately.",
+      "micTitle": "Clipy: allow AI agents to use the microphone?",
+      "micBody": "A local AI agent is asking Clipy to record your microphone along with the screen. Anything said near this computer will be captured.\n\nOnly allow this if you meant to talk the agent through something.\n\nAllow microphone recording?"
     },
     "errors": {
       "notSignedIn": "Not signed in",
